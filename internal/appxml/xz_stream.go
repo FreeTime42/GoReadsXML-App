@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -175,7 +177,8 @@ func ResolveXZTool() string {
 }
 
 func buildDirectXZCmd(ctx context.Context, xzPath string, blocks int) (*exec.Cmd, bool, error) {
-	if blocks > 1 {
+	isBranchSlice := strings.Contains(filepath.ToSlash(xzPath), "/archives/")
+	if blocks > 1 || isBranchSlice {
 		for _, bin := range []string{"xz", `C:\Program Files\Git\usr\bin\xz.exe`, `C:\Program Files (x86)\Git\usr\bin\xz.exe`} {
 			if lp, err := exec.LookPath(bin); err == nil {
 				return exec.CommandContext(ctx, lp, "-dc", "-T0", xzPath), false, nil

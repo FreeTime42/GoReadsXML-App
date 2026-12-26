@@ -1,25 +1,20 @@
 package appxml
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // SearchHitRow represents one unified record from XML base, forum_cards, or both merged.
 type SearchHitRow struct {
 	ID          int            `json:"id,omitempty"`
 	URL         string         `json:"url,omitempty"`
-	Source      string         `json:"source"` // "both", "xml", "forum"
+	Source      string         `json:"source"`
 	Title       string         `json:"title"`
 	Forum       string         `json:"forum"`
 	ForumID     int            `json:"forum_id,omitempty"`
@@ -63,6 +58,33 @@ func sliceRelFromForum(forum string) string {
 	return filepath.Join(splitForumSegments(forum)...)
 }
 
+func directSliceRelFromForum(forum string) string {
+	norm := strings.NewReplacer(" > ", "\n", " - ", "\n").Replace(forum)
+	var out []string
+	for _, p := range strings.Split(norm, "\n") {
+		if tr := sanitizeSliceName(strings.TrimSpace(p)); tr != "" {
+			out = append(out, tr)
+		}
+	}
+	return filepath.Join(out...)
+}
+
+func resolveForumArcFile(arcDir, forum string) (string, bool) {
+	if rel := directSliceRelFromForum(forum); rel != "" {
+		cand := filepath.Join(arcDir, rel+".xml.xz")
+		if _, err := os.Stat(cand); err == nil {
+			return cand, true
+		}
+	}
+	if rel := sliceRelFromForum(forum); rel != "" {
+		cand := filepath.Join(arcDir, rel+".xml.xz")
+		if _, err := os.Stat(cand); err == nil {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
 func matchAllTerms(titleLower string, terms []string) bool {
 	for _, t := range terms {
 		if !strings.Contains(titleLower, t) {
@@ -94,8 +116,7 @@ func buildXMLBranchForumIDMap(rootDir string) map[string]int {
 		if err != nil || fid <= 0 || len(br.Parts) == 0 {
 			continue
 		}
-		key := strings.ToLower(strings.Join(splitForumSegments(strings.Join(br.Parts, " > ")), " > "))
-		if key != "" {
+		if key := strings.ToLower(strings.Join(splitForumSegments(strings.Join(br.Parts, " > ")), " > ")); key != "" {
 			m[key] = fid
 		}
 	}
@@ -110,8 +131,7 @@ func resolveXMLForumID(xmlForum string, idMap map[string]int) int {
 	if len(segs) < 2 {
 		return 0
 	}
-	key := strings.ToLower(strings.Join(segs, " > "))
-	return idMap[key]
+	return idMap[strings.ToLower(strings.Join(segs, " > "))]
 }
 
 func isForumIDMovedDiff(xmlForumID, forumBranchID int) bool {
@@ -122,9 +142,7 @@ func applyForumCardToXMLHit(xh *SearchHitRow, fc ForumGameRecord, xmlIDMap map[s
 	if xh.ForumID <= 0 {
 		xh.ForumID = resolveXMLForumID(xh.Forum, xmlIDMap)
 	}
-	isOld := isUpdatedTorrentDiff(xh.Title, xh.SizeBytes, fc)
-	branchMoved := isForumIDMovedDiff(xh.ForumID, fc.ForumID)
-	hasDiff := isOld || branchMoved
+	hasDiff := isUpdatedTorrentDiff(xh.Title, xh.SizeBytes, fc) || isForumIDMovedDiff(xh.ForumID, fc.ForumID)
 	var xmlSnap SearchHitRow
 	if hasDiff {
 		xmlSnap = *xh
@@ -132,14 +150,9 @@ func applyForumCardToXMLHit(xh *SearchHitRow, fc ForumGameRecord, xmlIDMap map[s
 		xmlSnap.AltVersions = nil
 	}
 	xh.Source = "both"
-	xh.ID = fc.ID
-	xh.URL = fc.URL
-	xh.Seeders = fc.Seeders
-	xh.Leechers = fc.Leechers
-	xh.Downloads = fc.Downloads
-	xh.Author = fc.Author
-	xh.Date = fc.LastPostAt
-	xh.Status = fc.Status
+	xh.ID, xh.URL = fc.ID, fc.URL
+	xh.Seeders, xh.Leechers, xh.Downloads = fc.Seeders, fc.Leechers, fc.Downloads
+	xh.Author, xh.Date, xh.Status = fc.Author, fc.LastPostAt, fc.Status
 	if fc.ForumID > 0 {
 		xh.ForumID = fc.ForumID
 	}
@@ -153,14 +166,12 @@ func applyForumCardToXMLHit(xh *SearchHitRow, fc ForumGameRecord, xmlIDMap map[s
 			xh.Forum = fc.Branch
 		}
 		if fc.SizeBytes > 0 {
-			xh.SizeBytes = fc.SizeBytes
-			xh.Size = formatBytesShort(fc.SizeBytes)
+			xh.SizeBytes, xh.Size = fc.SizeBytes, formatBytesShort(fc.SizeBytes)
 		} else if fc.Size != "" {
 			xh.Size = fc.Size
 		}
 	} else if xh.SizeBytes <= 0 && fc.SizeBytes > 0 {
-		xh.SizeBytes = fc.SizeBytes
-		xh.Size = formatBytesShort(fc.SizeBytes)
+		xh.SizeBytes, xh.Size = fc.SizeBytes, formatBytesShort(fc.SizeBytes)
 	}
 	if xh.Forum == "" {
 		xh.Forum = fc.Branch
@@ -217,456 +228,6 @@ func collectTargetSliceFiles(rootDir string, scopes []string) []string {
 		}
 	}
 	return files
-}
-
-type cachedMovedXMLInfo struct {
-	title     string
-	forum     string
-	forumID   int
-	sizeBytes int64
-	hash      string
-	infoReady bool
-}
-
-var (
-	xmlMissingIDsCache sync.Map
-	xmlMovedHitsCache  sync.Map
-)
-
-var forumCardsMemCache = struct {
-	mu   sync.RWMutex
-	sig  string
-	all  []ForumGameRecord
-	byID map[int]ForumGameRecord
-	lows []string
-}{byID: make(map[int]ForumGameRecord)}
-
-func getCachedForumCards(rootDir string) ([]ForumGameRecord, map[int]ForumGameRecord, []string) {
-	baseDir := forumCardsDir(rootDir)
-	entries, err := os.ReadDir(baseDir)
-	if err != nil {
-		return nil, nil, nil
-	}
-	var sigB strings.Builder
-	var fileNames []string
-	for _, d := range entries {
-		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), "_b.jsonl") {
-			continue
-		}
-		info, iErr := d.Info()
-		if iErr != nil {
-			continue
-		}
-		fileNames = append(fileNames, d.Name())
-		fmt.Fprintf(&sigB, "%s:%d:%d;", d.Name(), info.Size(), info.ModTime().UnixNano())
-	}
-	sig := sigB.String()
-	forumCardsMemCache.mu.RLock()
-	if forumCardsMemCache.sig == sig && sig != "" {
-		all, byID, lows := forumCardsMemCache.all, forumCardsMemCache.byID, forumCardsMemCache.lows
-		forumCardsMemCache.mu.RUnlock()
-		return all, byID, lows
-	}
-	forumCardsMemCache.mu.RUnlock()
-
-	type parsedChunk struct {
-		recs []ForumGameRecord
-		lows []string
-	}
-	chunks := make([]parsedChunk, len(fileNames))
-	jobs := make(chan int, len(fileNames))
-	for i := range fileNames {
-		jobs <- i
-	}
-	close(jobs)
-	var wg sync.WaitGroup
-	workers := min(max(runtime.NumCPU(), 2), max(len(fileNames), 1))
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			rawPtr := searchBufPool.Get().(*[]byte)
-			defer searchBufPool.Put(rawPtr)
-			for idx := range jobs {
-				f, oErr := os.Open(filepath.Join(baseDir, fileNames[idx])) // #nosec G304
-				if oErr != nil {
-					continue
-				}
-				var ch parsedChunk
-				sc := bufio.NewScanner(f)
-				sc.Buffer(*rawPtr, 4*1024*1024)
-				for sc.Scan() {
-					raw := bytes.TrimSpace(sc.Bytes())
-					if len(raw) == 0 {
-						continue
-					}
-					var rec ForumGameRecord
-					if json.Unmarshal(raw, &rec) != nil || rec.ID <= 0 {
-						continue
-					}
-					ch.recs = append(ch.recs, rec)
-					ch.lows = append(ch.lows, strings.ToLower(rec.Title))
-				}
-				_ = f.Close()
-				chunks[idx] = ch
-			}
-		}()
-	}
-	wg.Wait()
-
-	total := 0
-	for _, ch := range chunks {
-		total += len(ch.recs)
-	}
-	all := make([]ForumGameRecord, 0, total)
-	lows := make([]string, 0, total)
-	byID := make(map[int]ForumGameRecord, total)
-	for _, ch := range chunks {
-		for i, rec := range ch.recs {
-			all = append(all, rec)
-			lows = append(lows, ch.lows[i])
-			byID[rec.ID] = rec
-		}
-	}
-	forumCardsMemCache.mu.Lock()
-	forumCardsMemCache.sig = sig
-	forumCardsMemCache.all = all
-	forumCardsMemCache.byID = byID
-	forumCardsMemCache.lows = lows
-	forumCardsMemCache.mu.Unlock()
-	return all, byID, lows
-}
-
-func searchInForumCards(rootDir string, terms, scopes []string, idQuery int, strictID bool, branchCounts map[string]int) []ForumGameRecord {
-	all, _, lows := getCachedForumCards(rootDir)
-	if len(all) == 0 {
-		return nil
-	}
-	var matched []ForumGameRecord
-	for i, rec := range all {
-		matchedID := idQuery > 0 && rec.ID == idQuery
-		if !matchedID && (strictID || !matchAllTerms(lows[i], terms)) {
-			continue
-		}
-		if !matchScopesBranch(rec.Branch, scopes) {
-			continue
-		}
-		if branchCounts != nil && rec.Branch != "" {
-			branchCounts[rec.Branch]++
-		}
-		matched = append(matched, rec)
-	}
-	return matched
-}
-
-func mergeXMLAndForumHits(xmlHits []SearchHitRow, forumHits []ForumGameRecord) []SearchHitRow {
-	if len(forumHits) == 0 {
-		for i := range xmlHits {
-			if xmlHits[i].Source == "" {
-				xmlHits[i].Source = "xml"
-			}
-		}
-		return xmlHits
-	}
-	rootDir := resolveProjectRoot()
-	xmlIDMap := buildXMLBranchForumIDMap(rootDir)
-
-	byID := make(map[int]int, len(forumHits))
-	usedForum := make([]bool, len(forumHits))
-	for i, fc := range forumHits {
-		byID[fc.ID] = i
-	}
-
-	out := make([]SearchHitRow, 0, len(xmlHits)+len(forumHits))
-	for _, xh := range xmlHits {
-		xh.Source = "xml"
-		fIdx := -1
-		if xh.ID > 0 {
-			if idx, ok := byID[xh.ID]; ok {
-				fIdx = idx
-			}
-		}
-		if fIdx >= 0 {
-			usedForum[fIdx] = true
-			applyForumCardToXMLHit(&xh, forumHits[fIdx], xmlIDMap)
-		}
-		out = append(out, xh)
-	}
-
-	var unmatched []ForumGameRecord
-	for i, fc := range forumHits {
-		if !usedForum[i] {
-			unmatched = append(unmatched, fc)
-		}
-	}
-	if len(unmatched) > 0 {
-		out = append(out, resolveUnmatchedForumCards(unmatched, xmlIDMap)...)
-	}
-	applyForumDiffDBToRows(rootDir, out)
-	return out
-}
-
-func resolveUnmatchedForumCards(cards []ForumGameRecord, xmlIDMap map[string]int) []SearchHitRow {
-	rootDir := resolveProjectRoot()
-	slicesDir := filepath.Join(rootDir, "local_data", "xml", "slices")
-	arcDir := filepath.Join(rootDir, "local_data", "xml", "archives")
-
-	byBranch := make(map[string][]int)
-	for i, fc := range cards {
-		byBranch[fc.Branch] = append(byBranch[fc.Branch], i)
-	}
-
-	out := make([]SearchHitRow, len(cards))
-	for i, fc := range cards {
-		sz := fc.Size
-		if fc.SizeBytes > 0 {
-			sz = formatBytesShort(fc.SizeBytes)
-		}
-		out[i] = SearchHitRow{
-			ID:        fc.ID,
-			URL:       fc.URL,
-			Source:    "forum",
-			Title:     fc.Title,
-			Forum:     fc.Branch,
-			ForumID:   fc.ForumID,
-			Size:      sz,
-			SizeBytes: fc.SizeBytes,
-			InfoReady: false,
-			Seeders:   fc.Seeders,
-			Leechers:  fc.Leechers,
-			Downloads: fc.Downloads,
-			Author:    fc.Author,
-			Date:      fc.LastPostAt,
-			Status:    fc.Status,
-		}
-	}
-
-	for branch, idxs := range byBranch {
-		if branch == "" {
-			continue
-		}
-		segs := splitForumSegments(branch)
-		if len(segs) == 0 {
-			continue
-		}
-		tsvPath := filepath.Join(append([]string{slicesDir}, segs...)...) + ".tsv"
-		f, err := os.Open(tsvPath) // #nosec G304
-		if err != nil {
-			continue
-		}
-		needByID := make(map[int]int, len(idxs))
-		for _, idx := range idxs {
-			fc := cards[idx]
-			if fc.ID > 0 {
-				needByID[fc.ID] = idx
-			}
-		}
-		_, stErr := os.Stat(filepath.Join(append([]string{arcDir}, segs...)...) + ".xml.xz")
-		infoReady := stErr == nil
-
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-		for sc.Scan() {
-			cols := strings.Split(sc.Text(), "\t")
-			if len(cols) < 5 {
-				continue
-			}
-			hitIdx := -1
-			if tid, aErr := strconv.Atoi(strings.TrimSpace(cols[4])); aErr == nil && tid > 0 {
-				if idx, ok := needByID[tid]; ok {
-					hitIdx = idx
-				}
-			}
-			if hitIdx >= 0 {
-				szBytes, _ := strconv.ParseInt(cols[2], 10, 64)
-				fc := cards[hitIdx]
-				xmlFID := resolveXMLForumID(cols[1], xmlIDMap)
-				hasDiff := isUpdatedTorrentDiff(cols[0], szBytes, fc) || isForumIDMovedDiff(xmlFID, fc.ForumID)
-				out[hitIdx].Source = "both"
-				out[hitIdx].Hash = cols[3]
-				out[hitIdx].InfoReady = infoReady
-				if hasDiff {
-					out[hitIdx].InfoOld = true
-					xmlID := fc.ID
-					if tid, aErr := strconv.Atoi(strings.TrimSpace(cols[4])); aErr == nil && tid > 0 {
-						xmlID = tid
-					}
-					out[hitIdx].AltVersions = []SearchHitRow{{
-						ID:        xmlID,
-						Source:    "xml",
-						Title:     cols[0],
-						Forum:     cols[1],
-						ForumID:   xmlFID,
-						Size:      formatBytesShort(szBytes),
-						SizeBytes: szBytes,
-						Hash:      cols[3],
-						InfoReady: infoReady,
-					}}
-				} else if szBytes > 0 {
-					out[hitIdx].SizeBytes = szBytes
-					out[hitIdx].Size = formatBytesShort(szBytes)
-				}
-			}
-		}
-		_ = f.Close()
-	}
-
-	var stillNeed []int
-	stillByID := make(map[int]int)
-	for i, row := range out {
-		if row.Source == "forum" && row.ID > 0 {
-			if _, knownMissing := xmlMissingIDsCache.Load(row.ID); knownMissing {
-				continue
-			}
-			if mvRaw, ok := xmlMovedHitsCache.Load(row.ID); ok {
-				mv := mvRaw.(cachedMovedXMLInfo)
-				fc := cards[i]
-				hasDiff := isUpdatedTorrentDiff(mv.title, mv.sizeBytes, fc) || isForumIDMovedDiff(mv.forumID, fc.ForumID)
-				out[i].Source = "both"
-				out[i].Hash = mv.hash
-				out[i].InfoReady = mv.infoReady
-				if hasDiff {
-					out[i].InfoOld = true
-					out[i].AltVersions = []SearchHitRow{{
-						ID:        row.ID,
-						Source:    "xml",
-						Title:     mv.title,
-						Forum:     mv.forum,
-						ForumID:   mv.forumID,
-						Size:      formatBytesShort(mv.sizeBytes),
-						SizeBytes: mv.sizeBytes,
-						Hash:      mv.hash,
-						InfoReady: mv.infoReady,
-					}}
-				} else if mv.sizeBytes > 0 {
-					out[i].SizeBytes = mv.sizeBytes
-					out[i].Size = formatBytesShort(mv.sizeBytes)
-				}
-				continue
-			}
-			stillNeed = append(stillNeed, row.ID)
-			stillByID[row.ID] = i
-		}
-	}
-	if len(stillNeed) > 0 {
-		initialNeed := append([]int(nil), stillNeed...)
-		allSlices := collectTargetSliceFiles(rootDir, nil)
-		jobs := make(chan string, len(allSlices))
-		for _, fp := range allSlices {
-			jobs <- fp
-		}
-		close(jobs)
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		workers := min(max(runtime.NumCPU(), 2), max(len(allSlices), 1))
-		for range workers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				rawPtr := searchBufPool.Get().(*[]byte)
-				defer searchBufPool.Put(rawPtr)
-				for fp := range jobs {
-					mu.Lock()
-					rem := len(stillByID)
-					mu.Unlock()
-					if rem == 0 {
-						return
-					}
-					f, err := os.Open(fp) // #nosec G304
-					if err != nil {
-						continue
-					}
-					sc := bufio.NewScanner(f)
-					sc.Buffer(*rawPtr, 4*1024*1024)
-					for sc.Scan() {
-						line := sc.Text()
-						lastTab := strings.LastIndexByte(line, '\t')
-						if lastTab < 0 {
-							continue
-						}
-						tid, aErr := strconv.Atoi(strings.TrimSpace(line[lastTab+1:]))
-						if aErr != nil || tid <= 0 {
-							continue
-						}
-						mu.Lock()
-						hitIdx, ok := stillByID[tid]
-						if ok {
-							delete(stillByID, tid)
-						}
-						mu.Unlock()
-						if !ok {
-							continue
-						}
-						cols := strings.Split(line, "\t")
-						if len(cols) < 5 {
-							continue
-						}
-						szBytes, _ := strconv.ParseInt(cols[2], 10, 64)
-						fc := cards[hitIdx]
-						xmlFID := resolveXMLForumID(cols[1], xmlIDMap)
-						hasDiff := isUpdatedTorrentDiff(cols[0], szBytes, fc) || isForumIDMovedDiff(xmlFID, fc.ForumID)
-						_, stErr := os.Stat(filepath.Join(arcDir, sliceRelFromForum(cols[1])+".xml.xz"))
-						infoReady := stErr == nil
-						xmlMovedHitsCache.Store(tid, cachedMovedXMLInfo{
-							title:     cols[0],
-							forum:     cols[1],
-							forumID:   xmlFID,
-							sizeBytes: szBytes,
-							hash:      cols[3],
-							infoReady: infoReady,
-						})
-						mu.Lock()
-						out[hitIdx].Source = "both"
-						out[hitIdx].Hash = cols[3]
-						out[hitIdx].InfoReady = infoReady
-						if hasDiff {
-							out[hitIdx].InfoOld = true
-							out[hitIdx].AltVersions = []SearchHitRow{{
-								ID:        tid,
-								Source:    "xml",
-								Title:     cols[0],
-								Forum:     cols[1],
-								ForumID:   xmlFID,
-								Size:      formatBytesShort(szBytes),
-								SizeBytes: szBytes,
-								Hash:      cols[3],
-								InfoReady: infoReady,
-							}}
-						} else if szBytes > 0 {
-							out[hitIdx].SizeBytes = szBytes
-							out[hitIdx].Size = formatBytesShort(szBytes)
-						}
-						mu.Unlock()
-					}
-					_ = f.Close()
-				}
-			}()
-		}
-		wg.Wait()
-		for _, id := range initialNeed {
-			if _, stillMissing := stillByID[id]; stillMissing {
-				xmlMissingIDsCache.Store(id, true)
-			}
-		}
-	}
-	return out
-}
-
-func lookupForumCardsByIDs(rootDir string, wantIDs map[int]bool) []ForumGameRecord {
-	if len(wantIDs) == 0 {
-		return nil
-	}
-	_, byID, _ := getCachedForumCards(rootDir)
-	if len(byID) == 0 {
-		return nil
-	}
-	out := make([]ForumGameRecord, 0, len(wantIDs))
-	for id := range wantIDs {
-		if rec, ok := byID[id]; ok {
-			out = append(out, rec)
-		}
-	}
-	return out
 }
 
 func sortUnifiedSearchHits(rows []SearchHitRow, sortBy string) {

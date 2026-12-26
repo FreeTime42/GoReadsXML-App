@@ -92,6 +92,7 @@ func ExtractSlicesFromXZ(ctx context.Context, xzPath, arcDir string, targets [][
 	var packWg sync.WaitGroup
 	var fileLocks sync.Map
 	var packedBytes atomic.Int64
+	var startedFiles sync.Map
 	var writtenFiles sync.Map
 	var skippedCnt atomic.Int64
 	for range min(max(runtime.NumCPU(), 2), 6) {
@@ -108,7 +109,6 @@ func ExtractSlicesFromXZ(ctx context.Context, xzPath, arcDir string, targets [][
 					writtenFiles.Store(job.outPath, true)
 				} else if ctx.Err() == nil {
 					skippedCnt.Add(1)
-					_ = os.Remove(winLongPath(job.outPath))
 					appendXMLConsoleLog("WARN", fmt.Sprintf("Пропуск порции %s: %v", filepath.Base(job.outPath), wErr))
 				}
 				job.data = nil
@@ -151,7 +151,7 @@ func ExtractSlicesFromXZ(ctx context.Context, xzPath, arcDir string, targets [][
 		}
 		b := buffers[outPath]
 		if b == nil {
-			if _, already := writtenFiles.Load(outPath); !already {
+			if _, loaded := startedFiles.LoadOrStore(outPath, true); !loaded {
 				_ = os.Remove(winLongPath(outPath))
 			}
 			b = new(bytes.Buffer)

@@ -115,8 +115,7 @@ func scanSingleSliceFile(fp, arcDir string, terms, scopes []string, idQuery int,
 		}
 		v, ok := arcCache.Load(forum)
 		if !ok {
-			_, stErr := os.Stat(filepath.Join(arcDir, sliceRelFromForum(forum)+".xml.xz"))
-			v = stErr == nil
+			_, v = resolveForumArcFile(arcDir, forum)
 			arcCache.Store(forum, v)
 		}
 		hits = append(hits, SearchHitRow{

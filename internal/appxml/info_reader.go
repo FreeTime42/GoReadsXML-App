@@ -103,8 +103,15 @@ func scanArchiveForHash(ctx context.Context, xzPath, targetHash string, fromArc 
 }
 
 func readSlot3ArchiveCard(ctx context.Context, rootDir, cleanHash, forum string) (TorrentInfoCard, bool) {
-	if rel := forumArcRelPath(forum); rel != "" {
-		arcBase := filepath.Join(rootDir, "local_data", "xml", "archives")
+	arcBase := filepath.Join(rootDir, "local_data", "xml", "archives")
+	var rels []string
+	if dRel := directSliceRelFromForum(forum); dRel != "" {
+		rels = append(rels, dRel)
+	}
+	if fRel := forumArcRelPath(forum); fRel != "" && (len(rels) == 0 || fRel != rels[0]) {
+		rels = append(rels, fRel)
+	}
+	for _, rel := range rels {
 		candidates := []string{filepath.Join(arcBase, rel+".xml.xz")}
 		if parts, err := filepath.Glob(filepath.Join(arcBase, rel+"_part*.xml.xz")); err == nil {
 			candidates = append(candidates, parts...)
