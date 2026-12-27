@@ -70,6 +70,10 @@ func InspectPrimaryArchive(rootDir string) ArchiveStatus {
 		return ArchiveStatus{Ready: false, Tool: tool, Error: fmt.Sprintf("Ошибка файла: %v", err)}
 	}
 	sizeGB := float64(info.Size()) / (1024 * 1024 * 1024)
+	errMsg := ""
+	if tool == "" {
+		errMsg = "Архив найден, но не обнаружен 7-Zip (установите 7-Zip или положите 7z.exe / 7za.exe в папку bin/)"
+	}
 	return ArchiveStatus{
 		Ready:     tool != "",
 		FileName:  filepath.Base(best),
@@ -78,5 +82,6 @@ func InspectPrimaryArchive(rootDir string) ArchiveStatus {
 		SizeGB:    float64(int(sizeGB*100)) / 100,
 		UpdatedAt: info.ModTime().Format("02.01.2006 15:04"),
 		Tool:      tool,
+		Error:     errMsg,
 	}
 }

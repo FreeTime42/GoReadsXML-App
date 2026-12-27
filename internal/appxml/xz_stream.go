@@ -161,9 +161,20 @@ func watch7zStderrProgress(r io.ReadCloser, pctBits *atomic.Uint64) {
 	}
 }
 
+func local7zCandidates() []string {
+	root := resolveProjectRoot()
+	return []string{
+		filepath.Join(root, "bin", "7z.exe"),
+		filepath.Join(root, "bin", "7za.exe"),
+		"7z", "7za",
+		`C:\Program Files\7-Zip\7z.exe`,
+		`C:\Program Files (x86)\7-Zip\7z.exe`,
+	}
+}
+
 // ResolveXZTool finds an available .xz decompressor binary (7z or xz) and returns its name.
 func ResolveXZTool() string {
-	for _, bin := range []string{"7z", "7za", `C:\Program Files\7-Zip\7z.exe`, `C:\Program Files (x86)\7-Zip\7z.exe`} {
+	for _, bin := range local7zCandidates() {
 		if _, err := exec.LookPath(bin); err == nil {
 			return "7z"
 		}
@@ -185,7 +196,7 @@ func buildDirectXZCmd(ctx context.Context, xzPath string, blocks int) (*exec.Cmd
 			}
 		}
 	}
-	for _, bin := range []string{"7z", "7za", `C:\Program Files\7-Zip\7z.exe`, `C:\Program Files (x86)\7-Zip\7z.exe`} {
+	for _, bin := range local7zCandidates() {
 		if lp, err := exec.LookPath(bin); err == nil {
 			return exec.CommandContext(ctx, lp, "e", "-so", "-bsp2", xzPath), true, nil
 		}
@@ -195,7 +206,7 @@ func buildDirectXZCmd(ctx context.Context, xzPath string, blocks int) (*exec.Cmd
 			return exec.CommandContext(ctx, lp, "-dc", "-T0", xzPath), false, nil
 		}
 	}
-	return nil, false, fmt.Errorf("не найден распаковщик .xz (установите 7-Zip или xz)")
+	return nil, false, fmt.Errorf("не найден распаковщик .xz (установите 7-Zip или положите 7z.exe/7za.exe в bin/)")
 }
 
 // OpenXZStreamWithProgress streams xzPath directly and kills child process immediately on cancel.
